@@ -2,8 +2,8 @@
 # Backup script for photography to NAS.
 #
 # Mirrors the listed relative folders from the source volume onto the SMB share
-# with rsync (--delete-after) and reports, for every file rsync actually writes
-# to the destination, its filename, size and transfer speed.
+# with rsync. rsync's own verbose output is the report: every file it writes and
+# every deletion it makes is printed as it happens, followed by its byte summary.
 # Handles interrupts and guarantees the NAS is unmounted even on errors.
 #
 # Optional environment overrides (testing, or copying to a local disk instead):
@@ -26,24 +26,7 @@ fi
 
 MOUNTED=false
 RSYNC_PID=""
-TAIL_PID=""
 FAILED=0
-TOTAL_CHECKED=0
-TOTAL_DELETED=0
-TOTAL_WRITTEN=0
-TOTAL_WRITTEN_BYTES=0
-BACKUPS_RUN=0
-
-# Format a byte count for humans (e.g. "813.4 MB"). LC_ALL=C keeps the decimal
-# point a "." regardless of the user's locale, matching the per-file table.
-human_bytes() {
-    LC_ALL=C awk -v b="${1:-0}" 'BEGIN {
-        if (b >= 1073741824)      printf "%.1f GB", b / 1073741824
-        else if (b >= 1048576)    printf "%.1f MB", b / 1048576
-        else if (b >= 1024)       printf "%.1f KB", b / 1024
-        else                      printf "%d B", b
-    }'
-}
 
 # Signal a process and everything it spawned, children first.
 #
@@ -66,13 +49,7 @@ cleanup() {
     trap - EXIT INT TERM        # run once, even when a signal triggered us
     printf '\nCleaning up...\n'
 
-    # Kill the log tailer and rsync if still running
-    if [ -n "${TAIL_PID}" ] && kill -0 "${TAIL_PID}" 2>/dev/null; then
-        kill "${TAIL_PID}" 2>/dev/null || true
-        wait "${TAIL_PID}" 2>/dev/null || true
-    fi
-    TAIL_PID=""
-
+    # Stop rsync if still running
     if [ -n "${RSYNC_PID}" ] && kill -0 "${RSYNC_PID}" 2>/dev/null; then
         echo "Terminating rsync (PID ${RSYNC_PID})..."
         kill_tree "${RSYNC_PID}" TERM
@@ -93,10 +70,7 @@ cleanup() {
     if [ "${MOUNTED}" = true ]; then
         echo "Unmounting NAS..."
         local attempt=0
-        while [ "${attempt}" -lt 5 ]; do
-            if diskutil unmount "${MOUNT_POINT}" >/dev/null 2>&1; then
-                break
-            fi
+        while [ "${attempt}" -lt 5 ] && ! diskutil unmount "${MOUNT_POINT}" >/dev/null 2>&1; do
             attempt=$((attempt + 1))
             sleep 2
         done
@@ -142,169 +116,44 @@ else
     fi
 fi
 
-# Report the files rsync wrote to the destination, with size and speed.
-#
-# openrsync prints itemized records ("%i|%l|%n") and, with --progress, one
-# progress line per chunk plus a final line carrying "(xfer#N, ...)" and the
-# rate. Every written regular file gets exactly one ">f" record and one
-# "(xfer#N)" line, so the Nth ">f" record is xfer#N; the two are joined on N
-# (their relative order in the log is not guaranteed, so they are indexed
-# rather than read sequentially). A file whose first seven change flags are
-# all "+" did not exist on the destination before this run.
-#
-# Prints a table to stdout and "<count> <bytes> <seconds>" to sumfile.
-report_written() {
-    local log="$1" sumfile="$2"
-    # Progress updates are carriage-return separated; give each its own line.
-    LC_ALL=C tr '\r' '\n' < "${log}" | LC_ALL=C awk -v sumfile="${sumfile}" '
-    function human(b,   u) {
-        if (b >= 1073741824)   { u = "GB"; b /= 1073741824 }
-        else if (b >= 1048576) { u = "MB"; b /= 1048576 }
-        else if (b >= 1024)    { u = "KB"; b /= 1024 }
-        else                   { return sprintf("%d B", b) }
-        return sprintf("%.1f %s", b, u)
-    }
-    function to_secs(t,   p) {
-        p = split(t, a, ":")
-        if (p == 3) return a[1] * 3600 + a[2] * 60 + a[3]
-        if (p == 2) return a[1] * 60 + a[2]
-        return 0
-    }
-    # Left-justify with padding spaces (printf "%-10s" would read a leading "-"
-    # in the value as a flag, which matters for the "-" speed placeholder).
-    function pad(s, w,   r) {
-        r = s
-        while (length(r) < w) r = r " "
-        return r
-    }
-    BEGIN { n = 0; total = 0; secs = 0 }
-    {
-        # ">f" + 9 flag chars + "|" + size + "|" + path (path last: it may contain "|")
-        if ($0 ~ /^>f/) {
-            n++
-            rest = $0; sub(/^[^|]*\|/, "", rest)
-            bar  = index(rest, "|")
-            size[n] = substr(rest, 1, bar - 1)
-            path[n] = substr(rest, bar + 1)
-            # "+++++++" = absent on the destination before this run
-            isnew[n] = ($0 ~ /^>f\+{7}\|/) ? 1 : 0
-            next
-        }
-        if ($0 ~ /\(xfer#[0-9]+,/) {
-            k = $0; sub(/.*\(xfer#/, "", k); sub(/,.*/, "", k)
-            rate[k] = ""
-            if (match($0, /[0-9.]+[KMG]?B\/s/))
-                rate[k] = substr($0, RSTART, RLENGTH)
-            elapsed[k] = ""
-            if (match($0, /[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/))
-                elapsed[k] = substr($0, RSTART, RLENGTH)
-        }
-    }
-    END {
-        if (n > 0) {
-            printf "  %s%s%s%s\n", pad("SIZE", 10), pad("SPEED", 12), pad("", 5), "FILE"
-            for (i = 1; i <= n; i++) {
-                total += size[i] + 0
-                if (elapsed[i] != "") secs += to_secs(elapsed[i])
-                printf "  %s%s%s%s\n", pad(human(size[i] + 0), 10),
-                       pad(rate[i] == "" ? "-" : rate[i], 12),
-                       pad(isnew[i] ? "new" : "upd", 5), path[i]
-            }
-        } else {
-            printf "  (nothing to transfer; destination already up to date)\n"
-        }
-        if (secs > 0 && total > 0)
-            printf "  %d file(s), %s total, average %s/s\n", n, human(total),
-                   human(total / secs)
-        else
-            printf "  %d file(s), %s total\n", n, human(total)
-        printf "%d %d %d\n", n, total, secs > sumfile
-        close(sumfile)
-    }'
-}
-
 backup() {
     local rel="${1%/}"                          # e.g. Z6_2/2026/12
     local src="${SOURCE_VOLUME}/${rel}"
     local dest="${MOUNT_POINT}/${rel}"
-    local file_count log sum written bytes secs rsync_status deleted=0 path
+    local status
 
     if [ ! -d "${src}" ]; then
         echo "Skipping ${rel}: source ${src} does not exist." >&2
         return 1
     fi
-
-    file_count=$(find "${src}" -type f 2>/dev/null | wc -l | tr -d ' ')
-    if [ "${file_count}" -eq 0 ]; then
+    # An empty source would let --delete-after wipe the destination: refuse.
+    if [ -z "$(find "${src}" -type f -print -quit 2>/dev/null)" ]; then
         echo "Skipping ${rel}: source ${src} contains no files." >&2
         return 1
     fi
 
-    printf '\nBacking up: %s -> %s (%s files)\n' "${src}" "${dest}" "${file_count}"
+    printf '\nBacking up: %s -> %s\n\n' "${src}" "${dest}"
 
-    log=$(mktemp "${TMPDIR:-/tmp}/nas-rsync.XXXXXX") || {
-        echo "Cannot create temp file for rsync log." >&2
-        return 1
-    }
-
+    # -v: rsync prints every file it writes and every deletion it makes, plus a
+    #   final byte summary; that output is the whole report.
     # --delete-after: deletions happen only after a successful transfer, so an
     #   interrupted run cannot remove NAS files whose replacements never arrived.
     # --partial: keeps partial files; note /usr/bin/rsync here is openrsync, which
     #   has no delta algorithm, so a retry re-sends whole files instead of resuming.
-    # --out-format: itemize every change; %l is the file size (not affected by -h),
-    #   %n the path, kept last so paths containing "|" survive parsing.
-    # --progress: needed for the per-file rate. LC_ALL=C keeps "2.11MB/s" dot-decimal.
-    # stdout+stderr go to the log (openrsync writes progress to stdout, not stderr);
-    # with a terminal attached the log is tailed so progress is still visible.
-    LC_ALL=C rsync -ah --partial --progress --delete-after \
-          --no-owner --no-group --no-perms --timeout=300 \
+    # Runs in the background so cleanup() can stop it on interrupt.
+    LC_ALL=C rsync -avh --partial --delete-after --timeout=300 \
+          --no-owner --no-group --no-perms \
           --exclude '.DS_Store' --exclude '.Spotlight-V100' \
-          --out-format='%i|%l|%n' \
-          "${src}/" "${dest}/" > "${log}" 2>&1 &
+          "${src}/" "${dest}/" &
     RSYNC_PID=$!
-    if [ -t 1 ]; then
-        tail -n +1 -f "${log}" &
-        TAIL_PID=$!
-    fi
     wait "${RSYNC_PID}"
-    rsync_status=$?
+    status=$?
     RSYNC_PID=""
-    if [ -n "${TAIL_PID}" ]; then
-        kill "${TAIL_PID}" 2>/dev/null || true
-        wait "${TAIL_PID}" 2>/dev/null || true
-        TAIL_PID=""
+
+    if [ "${status}" -ne 0 ]; then
+        echo "Warning: rsync exited with status ${status} for ${rel}. Run again to resume." >&2
     fi
-
-    # Report every path the mirror removed from the NAS, then a count
-    while IFS= read -r path; do
-        printf 'Deleted: %s/%s\n' "${dest}" "${path}"
-        deleted=$((deleted + 1))
-    done < <(LC_ALL=C tr '\r' '\n' < "${log}" | sed -n 's/^\*deleting //p')
-
-    # Report every file written to the destination: name, size, speed
-    sum=$(mktemp "${TMPDIR:-/tmp}/nas-summary.XXXXXX") || {
-        echo "Cannot create temp file for transfer summary." >&2
-        rm -f "${log}"
-        return 1
-    }
-    printf '\nFiles written to %s:\n' "${dest}"
-    report_written "${log}" "${sum}"
-    read -r written bytes secs < "${sum}"
-    rm -f "${sum}" "${log}"
-
-    TOTAL_CHECKED=$((TOTAL_CHECKED + file_count))
-    TOTAL_DELETED=$((TOTAL_DELETED + deleted))
-    TOTAL_WRITTEN=$((TOTAL_WRITTEN + written))
-    TOTAL_WRITTEN_BYTES=$((TOTAL_WRITTEN_BYTES + bytes))
-    BACKUPS_RUN=$((BACKUPS_RUN + 1))
-    printf 'Checked %s file(s), wrote %s file(s), deleted %d file(s).\n' \
-        "${file_count}" "${written}" "${deleted}"
-
-    if [ "${rsync_status}" -ne 0 ]; then
-        echo "Warning: rsync exited with status ${rsync_status} for ${rel}. Run again to resume." >&2
-        return "${rsync_status}"
-    fi
-    return 0
+    return "${status}"
 }
 
 # Run backups (dest paths are relative to the photography share root)
@@ -314,12 +163,6 @@ backup() {
 # backup "Z6_2/2026/11/" || FAILED=1
 backup "Z6_2/2026/12/" || FAILED=1
 
-if [ "${BACKUPS_RUN}" -gt 1 ]; then
-    printf '\nChecked %d file(s), wrote %d file(s) (%s), deleted %d file(s) in total across %d backups.\n' \
-        "${TOTAL_CHECKED}" "${TOTAL_WRITTEN}" \
-        "$(human_bytes "${TOTAL_WRITTEN_BYTES}")" \
-        "${TOTAL_DELETED}" "${BACKUPS_RUN}"
-fi
 if [ "${FAILED}" -ne 0 ]; then
     printf '\nOne or more backups FAILED.\n' >&2
     exit 1
